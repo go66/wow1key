@@ -12,7 +12,7 @@ Features:
     timing (rounds / loop gap / start delay)
   * Step list: keys are sent in order; each step has key, modifiers, hold time,
     wait time, jitter, a repeat count (1–10000) and a note; steps can be
-    dragged between sequences
+    dragged between sequences, with a ghost chip and drop-position line
   * Add / edit steps and sequences in the UI; the config is saved to
     profiles.json automatically
   * Global hotkeys: a start key and a stop key per profile, each picked as
@@ -31,6 +31,7 @@ Managed with uv: `uv sync` to install, `uv run wow1key` to start (see README.md)
 
 import ctypes
 import json
+import math
 import os
 import queue
 import sys
@@ -757,6 +758,98 @@ class StepRow(ctk.CTkFrame):
             note = note[:18] + "…"
         self.lbl_note.configure(text=note)
 
+
+class DragGhost:
+    """Chip drawn inside the main window that follows the pointer while dragging.
+
+    A separate always-on-top toplevel is fragile on Windows (Tk's HWND nesting
+    and DPI scaling make z-order / placement unreliable). Drawing on a Canvas
+    child of the main window is deterministic, never takes focus, and stays
+    above the step rows. The chip is clipped at the window edge, which is fine:
+    every valid drop target is inside the window anyway.
+    """
+
+    def __init__(self, parent, scale):
+        self.parent = parent
+        self.scale = max(1.0, scale)
+        self.w = int(340 * self.scale)
+        self.h = int(54 * self.scale)
+        self.canvas = tk.Canvas(parent, width=self.w, height=self.h, bd=0,
+                                highlightthickness=0, bg=_plain(COL_CARD))
+        self.canvas.bindtags(())           # never intercept the row's pointer grab
+        self.hide()
+
+    @staticmethod
+    def _round_rect(canvas, x1, y1, x2, y2, radius, **kwargs):
+        """Smooth polygon with rounded corners, drawn on a plain Canvas."""
+        points = []
+        for cx, cy, start in ((x2 - radius, y1 + radius, -90),
+                              (x2 - radius, y2 - radius, 0),
+                              (x1 + radius, y2 - radius, 90),
+                              (x1 + radius, y1 + radius, 180)):
+            for angle in range(start, start + 91, 15):
+                rad = math.radians(angle)
+                points.extend((cx + radius * math.cos(rad),
+                               cy + radius * math.sin(rad)))
+        return canvas.create_polygon(points, smooth=True, **kwargs)
+
+    def show(self, row, x_root, y_root):
+        """Redraw from the source row's labels, then place next to the pointer."""
+        s = self.scale
+        dark = ctk.get_appearance_mode() == "Dark"
+        card = _plain(COL_CARD)
+        shadow = "#080a0f" if dark else "#b9bfcb"
+        border = _plain(COL_ACCENT)
+        text = _plain(COL_TEXT)
+        muted = _plain(COL_MUTED)
+        cv = self.canvas
+        cv.configure(bg=card)
+        cv.delete("all")
+        r = int(12 * s)
+        self._round_rect(cv, 2 * s, 4 * s, self.w - 2 * s, self.h - 2 * s, r,
+                         fill=shadow, outline="")
+        self._round_rect(cv, s, s, self.w - 3 * s, self.h - 4 * s, r,
+                         fill=card, outline=border, width=max(1, int(1.5 * s)))
+
+        idx = row.lbl_idx.cget("text")
+        key = row.lbl_key.cget("text")
+        detail = row.lbl_detail.cget("text")
+        note = row.lbl_note.cget("text")
+        key = key if len(key) <= 26 else key[:25] + "…"
+        line2 = detail + (f"  ·  {note}" if note else "")
+        line2 = line2 if len(line2) <= 46 else line2[:45] + "…"
+        pad = int(13 * s)
+        # Font sizes are in points: Tk already scales them with the screen DPI,
+        # so they must NOT be multiplied by ``scale`` a second time.
+        cv.create_text((pad, int(7 * s)), anchor="nw", text=idx,
+                       font=tkfont.Font(family=FONT_FAMILY, size=9), fill=muted)
+        cv.create_text((pad + int(34 * s), int(4 * s)), anchor="nw", text=key,
+                       font=tkfont.Font(family=FONT_FAMILY, size=14, weight="bold"),
+                       fill=text)
+        cv.create_text((pad + int(34 * s), int(27 * s)), anchor="nw", text=line2,
+                       font=tkfont.Font(family=FONT_FAMILY, size=9), fill=muted)
+        self.canvas.tk.call("raise", str(self.canvas))
+        self.move(x_root, y_root)
+
+    def move(self, x_root, y_root):
+        """Offset from the pointer, clamped to the main window."""
+        x = int(x_root - self.parent.winfo_rootx() + 18 * self.scale)
+        y = int(y_root - self.parent.winfo_rooty() + 20 * self.scale)
+        x = max(0, min(x, self.parent.winfo_width() - self.w - 4))
+        y = max(0, min(y, self.parent.winfo_height() - self.h - 4))
+        self.canvas.place(x=x, y=y)
+
+    def hide(self):
+        try:
+            self.canvas.place_forget()
+        except tk.TclError:
+            pass
+
+    def destroy(self):
+        try:
+            self.canvas.destroy()
+        except tk.TclError:
+            pass
 
 
 class SequenceHeader(ctk.CTkFrame):
@@ -2618,6 +2711,8 @@ class App(ctk.CTk):
         self.current_group = ""
         self.hk_map = {}            # RegisterHotKey id -> (kind, sequence id)
         self._drag = None           # in-flight row drag
+        self._drag_ghost = None          # lazily created drag-follow chip
+        self._drop_line = None      # insertion marker inside the step list
         self._focus_pin = 0         # >0 while a dialog owns the highlighted row
         self._rows_seq_count = 0
         self._rows_key = None
@@ -3217,6 +3312,8 @@ class App(ctk.CTk):
         # hotkey change walks through here.
         pool = []
         for widget in self.scroll.winfo_children():
+            if widget is self._drop_line:
+                continue                    # the drag marker is placed, not gridded
             if isinstance(widget, StepRow):
                 widget.grid_forget()
                 pool.append(widget)
@@ -3312,26 +3409,41 @@ class App(ctk.CTk):
             return
         if not drag["moved"]:
             if abs(event.x_root - drag["x"]) + abs(event.y_root - drag["y"]) < 6:
-                return
+                return                              # allow an ordinary click
             drag["moved"] = True
             try:
-                drag["row"].configure(fg_color=COL_ROW_SEL)
+                drag["row"].configure(fg_color=COL_ROW_SEL, cursor="grabbing")
             except tk.TclError:
                 pass
+            if self._drag_ghost is None:
+                self._drag_ghost = DragGhost(self, self.scale)
+            self._drag_ghost.show(drag["row"], event.x_root, event.y_root)
+        elif self._drag_ghost is not None:
+            self._drag_ghost.move(event.x_root, event.y_root)
+        self._drag_autoscroll(event.y_root)
         target = self._drop_target(event.y_root)
         if target is not None:
-            si, _pi = target
+            si, pi = target
             name = self.sequences[si].get("name") or "Sequence"
-            self._set_status(f"Move to “{name}” — release to drop", COL_ACCENT)
+            self._set_status(f"Move to “{name}” · position {pi + 1} — release to drop",
+                             COL_ACCENT)
+            self._show_drop_line(event.y_root)
+        else:
+            self._hide_drop_line()
 
     def _drag_end(self, event):
         drag, self._drag = self._drag, None
-        if drag is None or not drag["moved"]:
+        if drag is None:
             return
+        if self._drag_ghost is not None:
+            self._drag_ghost.hide()
+        self._hide_drop_line()
         try:
-            drag["row"].configure(fg_color=COL_ROW)
+            drag["row"].configure(fg_color=COL_ROW, cursor="hand2")
         except tk.TclError:
             pass
+        if not drag["moved"]:
+            return
         target = self._drop_target(event.y_root)
         if target is None:
             self._set_status("Ready", COL_MUTED)
@@ -3343,6 +3455,63 @@ class App(ctk.CTk):
             self._refresh_rows(self.editing)
             return
         self.move_step(drag["si"], drag["pi"], dsi, dpi)
+
+    def _drag_autoscroll(self, y_root):
+        """Keep dragging past the viewport by scrolling near its top/bottom."""
+        canvas = getattr(self.scroll, "_parent_canvas", None)
+        if canvas is None:
+            return
+        try:
+            top, height = canvas.winfo_rooty(), canvas.winfo_height()
+        except tk.TclError:
+            return
+        edge = int(28 * self.scale)
+        if y_root < top + edge:
+            canvas.yview_scroll(-2, "units")
+        elif y_root > top + height - edge:
+            canvas.yview_scroll(2, "units")
+
+    def _show_drop_line(self, y_root):
+        """Draw the accent insertion line at the current drop position."""
+        anchor = self._drop_anchor(y_root)
+        if anchor is None:
+            self._hide_drop_line()
+            return
+        widget, after = anchor
+        try:
+            y = widget.winfo_y() + (widget.winfo_height() if after else 0)
+        except tk.TclError:
+            self._hide_drop_line()
+            return
+        height = max(2, int(3 * self.scale))
+        if self._drop_line is None or not self._drop_line.winfo_exists():
+            self._drop_line = tk.Frame(self.scroll, bg=_plain(COL_ACCENT), height=height)
+        self._drop_line.place(x=2, y=y - height // 2, relwidth=1, width=-12,
+                              height=height)
+        self._drop_line.lift()
+
+    def _hide_drop_line(self):
+        if self._drop_line is not None:
+            try:
+                if self._drop_line.winfo_exists():
+                    self._drop_line.place_forget()
+            except tk.TclError:
+                pass
+
+    def _drop_anchor(self, y_root):
+        """(widget, after) describing where the insertion line belongs."""
+        last = None
+        for kind, si, pi, widget in self.items:
+            try:
+                top, height = widget.winfo_rooty(), widget.winfo_height()
+            except tk.TclError:
+                continue
+            last = widget
+            if y_root < top + height:
+                if kind in ("h", "e"):
+                    return widget, True         # just below a header / empty hint
+                return widget, y_root > top + height / 2
+        return (last, True) if last is not None else None
 
     def _drop_target(self, y_root):
         """(sequence index, insert position) under the pointer."""
@@ -4119,6 +4288,8 @@ class App(ctk.CTk):
         self.hotkeys.set_mouse_hook(False)
         self.hotkeys.set_hotkeys([])
         self.overlay.destroy()
+        if self._drag_ghost is not None:
+            self._drag_ghost.destroy()
         time.sleep(0.05)
         self.destroy()
 
