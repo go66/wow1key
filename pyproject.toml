@@ -1,6 +1,6 @@
 [project]
 name = "wow1key"
-version = "1.1.0"
+version = "1.6.3"
 description = "WoW Key Sequence — a key-macro tool with a CustomTkinter UI and SendInput injection"
 readme = "README.md"
 requires-python = ">=3.9"
