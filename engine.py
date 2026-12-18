@@ -343,6 +343,10 @@ class Runner(threading.Thread):
     def stop(self):
         self._stop_event.set()
 
+    def is_running(self):
+        """Alive and not already stopping — a quick second toggle starts fresh."""
+        return self.is_alive() and not self._stop_event.is_set()
+
     def run(self):
         if winmm:
             try:

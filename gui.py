@@ -23,8 +23,10 @@ Features:
     reopening the window keeps the binding; a bound run pauses while another
     window is in front and resumes when it comes back
   * Translucent key HUD: a tiny always-on-top overlay shows the last key sent
-    and the stop key while a run is active; it hides one second after the last
-    step and can be dragged to a different spot
+    and the stop key while a run is active. A single click toggles Start / Stop
+    (last run's sequence on start); clicking to Stop pins the HUD on screen as
+    a persistent button until the next click starts again, while a hotkey stop
+    lets it fade after a few seconds. Dragging moves it and never steals focus
 
 Managed with uv: `uv sync` to install, `uv run wow1key` to start (see README.md).
 """
@@ -1037,10 +1039,15 @@ class KeyOverlay:
     draws over fullscreen game windows without stealing their focus. Games that
     claim the topmost z-order themselves are handled by re-pinning the window
     every 200 ms while it is visible. Each new step replaces the key text and
-    restarts a 1.5-second timer; a timeout hides the window again.
+    restarts a 5-second timer; a timeout hides the window again. A single click
+    toggles the run (stop the active sequence / start the last one again) and
+    never takes the game's focus. A click that stops a run pins the STOPPED HUD
+    on screen with no timer, so it stays until the next click starts a run; a
+    hotkey stop instead shows STOPPED for one 5-second window, then hides.
 
     Dragging is handled by :class:`WindowDrag`; the last position is kept in
-    ``ui.json`` so the HUD stays where the user put it across runs.
+    ``ui.json`` so the HUD stays where the user put it across runs. A click is
+    told apart from a drag by how far the pointer travels while held.
     """
 
     WIDTH, HEIGHT = 196, 60       # logical pixels; scaled to physical below
@@ -1048,17 +1055,20 @@ class KeyOverlay:
     # a DPI-multiplied size here makes the text ~3x too large (the stop key was
     # pushed out of the window entirely). Keep them small and fixed.
     KEY_FONT_PT, STOP_FONT_PT = 14, 8
-    VISIBLE_MS = 1500
+    VISIBLE_MS = 5000       # grace period: time to click the HUD before it hides
     PIN_MS = 200
     ALPHA = 220                   # 0..255 (about 86% opaque)
 
-    def __init__(self, master, ui):
+    def __init__(self, master, ui, on_toggle=None):
         self.ui = ui
+        self._on_toggle = on_toggle
         self._hwnd = 0
         self._visible = False
         self._hide_id = None
         self._pin_id = None
         self._dragging = False
+        self._press_pos = None
+        self._moved = False
         self._stop_text = "Not set"
 
         # A plain Toplevel, not CTkToplevel: CTk asynchronously re-applies its
@@ -1087,13 +1097,13 @@ class KeyOverlay:
 
         self.lbl_key = tk.Label(
             self.win, text="", anchor="w", bg="#111722", fg="#ffffff",
-            font=self._font_key)
+            font=self._font_key, cursor="hand2")
         self.lbl_key.grid(row=0, column=0, sticky="w",
                           padx=(int(9 * scale), int(6 * scale)),
                           pady=(int(4 * scale), 0))
         self.lbl_stop = tk.Label(
             self.win, text="", anchor="w", bg="#111722", fg="#9fb3cd",
-            font=self._font_stop)
+            font=self._font_stop, cursor="hand2")
         self.lbl_stop.grid(row=1, column=0, sticky="w",
                            padx=(int(9 * scale), int(6 * scale)),
                            pady=(0, int(5 * scale)))
@@ -1102,6 +1112,7 @@ class KeyOverlay:
         # binding on the window is enough (and avoids moving twice per drag).
         WindowDrag(self.win).bind(self.win)
         self.win.bind("<Button-1>", self._start_drag, add="+")
+        self.win.bind("<B1-Motion>", self._motion, add="+")
         self.win.bind("<ButtonRelease-1>", self._end_drag, add="+")
 
     def _style(self):
@@ -1185,35 +1196,55 @@ class KeyOverlay:
         except Exception:
             pass
 
-    def _start_drag(self, _event=None):
+    def _start_drag(self, event=None):
         self._dragging = True
+        self._moved = False
+        self._press_pos = (event.x_root, event.y_root) if event is not None else None
+
+    def _motion(self, event=None):
+        """Flag a real drag so the matching release does not count as a click."""
+        if event is not None and self._press_pos:
+            dx = abs(event.x_root - self._press_pos[0])
+            dy = abs(event.y_root - self._press_pos[1])
+            if dx + dy > 4:
+                self._moved = True
 
     def _end_drag(self, _event=None):
         self._dragging = False
-        self._save_pos()
+        clicked = self._press_pos is not None and not self._moved
+        self._press_pos = None
+        if clicked and self._on_toggle is not None:
+            try:
+                self._on_toggle()
+            except Exception:
+                pass
+        else:
+            self._save_pos()
 
     def _hide_timeout(self):
-        # A drag must not be cut short by the 1.5-second timer.
+        # A drag must not be cut short by the 5-second timer.
         if self._dragging:
             self._arm_hide()
         else:
             self.hide()
 
-    def _arm_hide(self):
+    def _cancel_hide(self):
         if self._hide_id is not None:
             try:
                 self.win.after_cancel(self._hide_id)
             except Exception:
                 pass
+            self._hide_id = None
+
+    def _arm_hide(self):
+        self._cancel_hide()
         self._hide_id = self.win.after(self.VISIBLE_MS, self._hide_timeout)
 
-    def show(self, key_text, stop_text=None):
-        """Show (or refresh) the HUD and restart the 1.5-second countdown."""
+    def _present(self, key_text, stop_line, timeout=True):
+        """Show (or refresh) the HUD. With timeout=False it stays until hidden."""
         try:
-            if stop_text is not None:
-                self._stop_text = stop_text
             self.lbl_key.configure(text=key_text or "…")
-            self.lbl_stop.configure(text=f"Stop  {self._stop_text or 'Not set'}")
+            self.lbl_stop.configure(text=stop_line)
             self._fit_width()
             if not self._visible:
                 self.win.deiconify()
@@ -1227,9 +1258,28 @@ class KeyOverlay:
                     pass
                 self.win.after(30, self._first_show_ready)
                 self._pin()
-            self._arm_hide()
+            if timeout:
+                self._arm_hide()
+            else:
+                self._cancel_hide()    # pinned: no auto-hide countdown
         except tk.TclError:
             pass
+
+    def show(self, key_text, stop_text=None):
+        """Show the key being sent (or … while a run starts) and restart the timer."""
+        if stop_text is not None:
+            self._stop_text = stop_text
+        self._present(key_text, f"Stop  {self._stop_text or 'Not set'}")
+
+    def show_stopped(self, stop_text=None, pin=False):
+        """Show STOPPED. Pinned stays on screen; otherwise hides after 5 s."""
+        if stop_text is not None:
+            self._stop_text = stop_text
+        self._present("STOPPED", "Click to Start / Stop", timeout=not pin)
+
+    def is_visible(self):
+        """True while the HUD is on screen (running, resting or pinned)."""
+        return bool(self._visible)
 
     def hide(self):
         """Cancel the countdown / pin loop and withdraw the HUD."""
@@ -2702,6 +2752,8 @@ class App(ctk.CTk):
         self.editing = 0            # flat index of the selected step
         self.runner = None
         self.running_seq = None     # id of the sequence currently running
+        self.last_seq_id = None     # last started sequence — the HUD's click target
+        self._overlay_pinned = False  # True after a click-stop: HUD stays until next click
         self.q = queue.Queue()
         self.rows = []              # StepRow widgets, in flat order
         self.items = []             # (kind, seq index, step index, widget), display order
@@ -2727,7 +2779,7 @@ class App(ctk.CTk):
         self._init_fonts()
         self._build_ui()
         self._overlay_stop = "Not set"   # stop key captured when a run starts
-        self.overlay = KeyOverlay(self, self.ui)
+        self.overlay = KeyOverlay(self, self.ui, on_toggle=self._toggle_overlay)
         self.hotkeys = HotkeyManager(self.q)
         self.picker = WindowPicker(self, self._on_pick_target)
 
@@ -3188,14 +3240,18 @@ class App(ctk.CTk):
             if ev[1]:
                 self.overlay.show("…", self._overlay_stop)
             else:
-                self.overlay.hide()
+                # A click-stop pins the HUD until the next click; a hotkey stop
+                # or a natural finish only holds it for one grace period.
+                self.overlay.show_stopped(self._overlay_stop, pin=self._overlay_pinned)
         elif kind == "step":
             rnd, idx = ev[1], ev[2]
             sid = ev[3] if len(ev) > 3 else self.running_seq
             if sid != self.running_seq:
                 return                  # tail event of a preempted runner
             if idx < 0:
-                self.overlay.hide()
+                # Runner finished: hold STOPPED (pinned if the stop came from a
+                # click). The state event that follows refreshes the same view.
+                self.overlay.show_stopped(self._overlay_stop, pin=self._overlay_pinned)
                 return
             seq = self._seq_by_id(self.running_seq)
             name = (seq or {}).get("name") or "sequence"
@@ -4008,7 +4064,9 @@ class App(ctk.CTk):
 
         rounds, loop_gap, start_delay = self._seq_timing(seq)
         label = f"{self._group_name()}/{seq.get('name')}"
+        self._overlay_pinned = False   # a new run resumes normal delayed hiding
         self.running_seq = seq_id
+        self.last_seq_id = seq_id   # remembered for the HUD's click-to-start
         # Capture the live profile's stop key: switching profiles mid-run must
         # not change what the HUD tells the user to press.
         self._overlay_stop = hk_text(self.settings.get("hotkey_stop"))
@@ -4038,10 +4096,44 @@ class App(ctk.CTk):
         self._refresh_rows()
         self.runner.start()
 
-    def stop_run(self):
-        if self.runner is not None and self.runner.is_alive():
-            self.runner.stop()
+    def stop_run(self, pin=False):
+        """Stop the live sequence. `pin` keeps the HUD on screen until next click.
+
+        A hotkey stop (pin=False) lets the HUD fade out after the grace period;
+        a click stop (pin=True) holds it there as a persistent Start/Stop button.
+        """
+        was_pinned = self._overlay_pinned
+        self._overlay_pinned = bool(pin)
+        runner = self.runner
+        if runner is not None and runner.is_alive():
+            runner.stop()
             self._log("Stopping…")
+        elif was_pinned and self.overlay.is_visible():
+            # Stop hotkey while the HUD is pinned with nothing running: dismiss it.
+            self.overlay.hide()
+
+    def _toggle_overlay(self):
+        """A single click on the HUD flips Start ↔ Stop.
+
+        While a sequence is live, clicking stops it and pins the HUD on screen
+        until the next click. Otherwise clicking starts the last sequence that
+        ran (falling back to the first one if this is a fresh profile with no
+        history). Called from the UI thread via Tk events.
+        """
+        runner = self.runner
+        if runner is not None and runner.is_running():
+            self._log("HUD click — stopping (HUD stays)…")
+            self.stop_run(pin=True)
+            return
+        seq_id = self.last_seq_id
+        if not seq_id or self._seq_by_id(seq_id) is None:
+            first = self.sequences[0] if self.sequences else None
+            seq_id = first.get("id") if first else None
+        if not seq_id:
+            self._log("HUD click — no sequence to start yet; add one first.")
+            return
+        self._log("HUD click — starting…")
+        self.start_sequence(seq_id)
 
     # ------------------------------------------------------------ log
     def _log(self, text):
